@@ -49,14 +49,17 @@ final class HLSCacheProxy: @unchecked Sendable {
         config.httpMaximumConnectionsPerHost = 6
         upstream = URLSession(configuration: config)
 
-        // Suspension can close the listening socket; reopen it on the same port when the app
-        // comes back so players created before still reach it.
-        NotificationCenter.default.addObserver(
-            forName: Notification.Name("UIApplicationWillEnterForegroundNotification"),
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            self?.queue.async { self?.restartIfNeeded() }
+        // tvOS closes the listening socket while the app is suspended, but the listener still
+        // reports `.ready`. When the app comes back, check the port really answers and reopen it
+        // (on the same port, so players created before still reach it).
+        for name in ["UIApplicationWillEnterForegroundNotification", "UIApplicationDidBecomeActiveNotification"] {
+            NotificationCenter.default.addObserver(
+                forName: Notification.Name(name),
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.queue.async { self?.rebuildIfUnhealthy() }
+            }
         }
     }
 
@@ -76,7 +79,7 @@ final class HLSCacheProxy: @unchecked Sendable {
         let session = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)
         let ready: UInt16? = queue.sync {
             sessions[String(session)] = headers
-            startListenerIfNeeded()
+            rebuildIfUnhealthy()
             return port
         }
         let readyPort = ready ?? waitForPort(timeout: 2)
@@ -122,7 +125,8 @@ final class HLSCacheProxy: @unchecked Sendable {
             case .ready:
                 self.port = newListener?.port?.rawValue
                 self.preferredPort = self.port
-            case .failed(let error):
+            case .failed(let error), .waiting(let error):
+                // A listener can't use a network path that comes back later, so waiting is failing.
                 Self.log.error("listener failed: \(error.localizedDescription, privacy: .public)")
                 newListener?.cancel()
                 if self.listener === newListener {
@@ -147,14 +151,62 @@ final class HLSCacheProxy: @unchecked Sendable {
         newListener.start(queue: queue)
     }
 
-    private func restartIfNeeded() {
-        if let listener, listener.state != .ready {
-            listener.cancel()
-            self.listener = nil
-            port = nil
-        }
+    /// Starts the listener, or replaces it when its port no longer accepts connections. Runs on `queue`.
+    private func rebuildIfUnhealthy() {
+        guard let listener else { return startListenerIfNeeded() }
+        // Still starting; its state handler sets the port.
+        guard let port else { return }
+        guard !Self.isAcceptingConnections(port: port) else { return }
+        Self.log.error("listener on port \(port) stopped accepting connections; reopening")
+        // Cleared first, so the `.cancelled` callback for the old listener changes nothing.
+        self.listener = nil
+        self.port = nil
+        listener.cancel()
         startListenerIfNeeded()
     }
+
+    /// Opens and closes a TCP connection to `127.0.0.1:port`. A socket tvOS closed during
+    /// suspension refuses it at once; a live one is accepted by the kernel without waiting on
+    /// `queue`, so calling this on `queue` can't deadlock.
+    static func isAcceptingConnections(port: UInt16, timeoutMilliseconds: Int32 = 250) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        // Can't test: assume it works, as before this check existed.
+        guard fd >= 0 else { return true }
+        defer { close(fd) }
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK)
+
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let result = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if result == 0 { return true }
+        guard errno == EINPROGRESS else { return false }
+        var descriptor = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        guard poll(&descriptor, 1, timeoutMilliseconds) > 0 else { return false }
+        var socketError: Int32 = 0
+        var length = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &socketError, &length) == 0 else { return false }
+        return socketError == 0
+    }
+
+    #if DEBUG
+    /// Test hook: closes the listening socket but leaves the listener looking ready, the way tvOS
+    /// leaves it after suspension.
+    func simulateSuspendedSocketForTesting() {
+        queue.sync {
+            listener?.stateUpdateHandler = nil
+            listener?.cancel()
+        }
+    }
+    #endif
 
     // MARK: Connections
 
@@ -359,6 +411,13 @@ final class HLSCacheProxy: @unchecked Sendable {
         let name = url.lastPathComponent.isEmpty ? "file" : url.lastPathComponent
         let safeName = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "file"
         return URL(string: "http://127.0.0.1:\(port)/\(session)/\(encoded)/\(safeName)")!
+    }
+
+    /// The server URL behind a URL from `proxiedURL(for:headers:)`, or `nil` when `url` isn't one.
+    /// The player uses it to play a stream directly when the proxy fails.
+    static func directURL(forProxied url: URL) -> URL? {
+        guard url.scheme == "http", url.host == "127.0.0.1" else { return nil }
+        return decode(path: url.path)?.url
     }
 
     static func decode(path: String) -> (session: String, url: URL)? {

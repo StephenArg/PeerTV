@@ -641,6 +641,12 @@ final class PlayerCoordinator: NSObject, AVPlayerViewControllerDelegate, AVPictu
     private var rateBeforeTouchHoldBoost: Float?
     private var statusObservation: NSKeyValueObservation?
     private var initialLoadObservation: NSKeyValueObservation?
+    /// Watches the current item for a failure while no load or switch observer is waiting on it,
+    /// so a stream that stops reaching `HLSCacheProxy` mid-video falls back to the server.
+    private var relayFailureObservation: NSKeyValueObservation?
+    /// The proxied item already handed to `recoverFromRelayFailure`, so two observers seeing the
+    /// same failure recover once.
+    private weak var relayRecoveredItem: AVPlayerItem?
     private var loadingOverlay: UIView?
     private var isSwitching = false
     private var endObserver: Any?
@@ -649,6 +655,8 @@ final class PlayerCoordinator: NSObject, AVPlayerViewControllerDelegate, AVPictu
     private var transportBar: TransportBarController?
     private var pictureInPictureController: AVPictureInPictureController?
     private var isInPictureInPicture = false
+    /// Between AVKit's `willStart` and its `didStart` or failure: the corner window is opening.
+    private var isPictureInPictureStarting = false
     /// Set when a resolution or playlist swap replaces `AVPlayer` while PiP is up.
     /// The next PiP stop is that swap, not the user closing the window, so playback
     /// stays up and PiP is restarted if the system dropped it.
@@ -657,6 +665,8 @@ final class PlayerCoordinator: NSObject, AVPlayerViewControllerDelegate, AVPictu
     /// Pending start that waits for `isPictureInPicturePossible` after the source layer is handed the video.
     private var pendingPictureInPictureStart: DispatchWorkItem?
     private static let pictureInPictureStartTimeout: TimeInterval = 3
+    /// How long a pending start waits before re-attaching the source layer.
+    private static let pictureInPictureReattachDelay: TimeInterval = 0.6
     private var title: String
     private weak var playlistPickerHost: UIViewController?
     private var captions: [PeerTubeCaption] = []
@@ -741,6 +751,7 @@ final class PlayerCoordinator: NSObject, AVPlayerViewControllerDelegate, AVPictu
         reportCurrentTime()
         startProgressReporting()
         observeInitialItemIfNeeded(player: player)
+        observeRelayFailures(on: player)
         // tvOS can end a suspended app without telling it, so don't wait for the player to close.
         resignActiveObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.willResignActiveNotification,
@@ -1090,6 +1101,7 @@ final class PlayerCoordinator: NSObject, AVPlayerViewControllerDelegate, AVPictu
                     if let ne = err as NSError? {
                         PlaybackLog.log.error("NSError domain=\(ne.domain, privacy: .public) code=\(ne.code)")
                     }
+                    if self.recoverFromRelayFailure(of: item) { return }
                     self.initialLoadObservation?.invalidate()
                     self.initialLoadObservation = nil
                     let message = err?.localizedDescription ?? "The stream could not be opened."
@@ -1107,6 +1119,67 @@ final class PlayerCoordinator: NSObject, AVPlayerViewControllerDelegate, AVPictu
                 }
             }
         }
+    }
+
+    // MARK: Rewind cache fallback
+
+    /// Fails over any item on `player` that fails after its load or switch observer is done.
+    private func observeRelayFailures(on player: AVPlayer) {
+        relayFailureObservation = player.observe(\.currentItem?.status, options: [.new]) { [weak self] player, _ in
+            DispatchQueue.main.async {
+                guard let self, player === self.player,
+                      let item = player.currentItem, item.status == .failed else { return }
+                // While these wait on the item, they handle its failure (with the right position).
+                guard self.initialLoadObservation == nil, self.statusObservation == nil else { return }
+                _ = self.recoverFromRelayFailure(of: item)
+            }
+        }
+    }
+
+    /// When `item` was streaming through `HLSCacheProxy`, plays the same stream straight from the
+    /// server at `resumeAt` (default: where playback was or was about to start), so the rewind
+    /// cache can't stop a video from playing. Returns `true` when it took over, now or for an
+    /// earlier report of the same failure; the caller then shows no error. The replacement
+    /// doesn't use the proxy, so a second failure is reported normally.
+    private func recoverFromRelayFailure(of item: AVPlayerItem, resumeAt: TimeInterval? = nil) -> Bool {
+        if item === relayRecoveredItem { return true }
+        guard !didCallDismiss, let controller,
+              let relayURL = (item.asset as? AVURLAsset)?.url,
+              let directURL = HLSCacheProxy.directURL(forProxied: relayURL) else { return false }
+        relayRecoveredItem = item
+        let error = item.error as NSError?
+        PlaybackLog.log.error("rewind cache stream failed videoId=\(self.videoId, privacy: .public) domain=\(error?.domain ?? "nil", privacy: .public) code=\(error?.code ?? 0); playing from the server directly")
+
+        let seekSeconds: TimeInterval
+        if let resumeAt {
+            seekSeconds = resumeAt
+        } else if !hasStartedInitialPlayback {
+            // Never started: begin where the first attempt would have.
+            seekSeconds = pendingResumeAt ?? 0
+            pendingResumeAt = nil
+            hasStartedInitialPlayback = true
+        } else {
+            let now = player.map { CMTimeGetSeconds($0.currentTime()) } ?? 0
+            seekSeconds = now.isFinite ? now : 0
+        }
+
+        isSwitching = true
+        player?.pause()
+        showLoadingOverlay(in: controller)
+        let asset = AVPlayerViewControllerRepresentable.makeAsset(
+            url: directURL,
+            accessToken: accessToken,
+            instanceBaseURL: instanceBaseURL,
+            cachesSegments: false
+        )
+        performAssetSwap(
+            asset: asset,
+            seekSeconds: seekSeconds,
+            targetSpeed: currentSpeed,
+            isHLSToMasterAuto: false,
+            controller: controller
+        )
+        return true
     }
 
     /// Forward-buffer hint for the quality now selected: the Buffer cap setting converted from
@@ -1429,6 +1502,7 @@ final class PlayerCoordinator: NSObject, AVPlayerViewControllerDelegate, AVPictu
                     } else if item.status == .failed {
                         let err = item.error
                         PlaybackLog.log.error("playlist item failed videoId=\(self.videoId, privacy: .public) \(err?.localizedDescription ?? "nil", privacy: .public)")
+                        if self.recoverFromRelayFailure(of: item, resumeAt: 0) { return }
                         self.statusObservation?.invalidate()
                         self.statusObservation = nil
                         self.isSwitching = false
@@ -1775,6 +1849,9 @@ final class PlayerCoordinator: NSObject, AVPlayerViewControllerDelegate, AVPictu
             self.returnVideoToFullScreenPlayer()
         }
         pendingPictureInPictureStart = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.pictureInPictureReattachDelay) { [weak self] in
+            self?.reattachPictureInPictureSourceIfStillWaiting()
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.pictureInPictureStartTimeout, execute: timeout)
     }
 
@@ -1782,6 +1859,23 @@ final class PlayerCoordinator: NSObject, AVPlayerViewControllerDelegate, AVPictu
         logPictureInPicture("isPictureInPicturePossible changed to \(possible)")
         guard possible, pendingPictureInPictureStart != nil else { return }
         beginPictureInPicture()
+    }
+
+    /// Some files never become possible on their own: with a 4K 59.94 fps H.264 download, AVKit
+    /// reported PiP as impossible while the source layer showed the video, and possible again just
+    /// after the layer was re-attached to the player, when starting worked. Streams don't need this.
+    private func reattachPictureInPictureSourceIfStillWaiting() {
+        guard pendingPictureInPictureStart != nil,
+              pictureInPictureController?.isPictureInPicturePossible != true, let player,
+              let container = containerController as? PlayerContainerViewController else { return }
+        logPictureInPicture("still not possible; re-attaching the source layer \(pictureInPictureStateSummary())")
+        let playbackRate = player.rate
+        container.setPictureInPicturePlayer(nil)
+        container.setPictureInPicturePlayer(player)
+        player.seek(to: player.currentTime(), toleranceBefore: .zero, toleranceAfter: .zero)
+        if playbackRate > 0 {
+            player.rate = playbackRate
+        }
     }
 
     private func beginPictureInPicture() {
@@ -1829,13 +1923,20 @@ final class PlayerCoordinator: NSObject, AVPlayerViewControllerDelegate, AVPictu
             }
         }()
         let bounds = layer?.bounds ?? .zero
-        return "supported=\(AVPictureInPictureController.isPictureInPictureSupported()) possible=\(pip?.isPictureInPicturePossible ?? false) active=\(pip?.isPictureInPictureActive ?? false) controller=\(pip != nil) rate=\(player?.rate ?? -1) item=\(itemStatus) layerInHierarchy=\(layer?.superlayer != nil) layerBounds=\(Int(bounds.width))x\(Int(bounds.height)) layerReady=\(layer?.isReadyForDisplay ?? false) samePlayer=\(layer?.player === player) vcPlayer=\(controller?.player != nil)"
+        let source: String = {
+            guard let url = (player?.currentItem?.asset as? AVURLAsset)?.url else { return "none" }
+            if url.isFileURL { return "file.\(url.pathExtension)" }
+            return HLSCacheProxy.directURL(forProxied: url) != nil ? "relay" : "stream"
+        }()
+        let size = player?.currentItem?.presentationSize ?? .zero
+        return "src=\(source) size=\(Int(size.width))x\(Int(size.height)) supported=\(AVPictureInPictureController.isPictureInPictureSupported()) possible=\(pip?.isPictureInPicturePossible ?? false) active=\(pip?.isPictureInPictureActive ?? false) controller=\(pip != nil) rate=\(player?.rate ?? -1) item=\(itemStatus) layerInHierarchy=\(layer?.superlayer != nil) layerBounds=\(Int(bounds.width))x\(Int(bounds.height)) layerReady=\(layer?.isReadyForDisplay ?? false) samePlayer=\(layer?.player === player) vcPlayer=\(controller?.player != nil)"
     }
 
     /// Stops the corner window and runs the normal end-of-playback cleanup.
     /// Used when the user starts a different video while one is still in Picture in Picture.
     func stopPictureInPictureAndCleanup() {
         isInPictureInPicture = false
+        isPictureInPictureStarting = false
         resumePictureInPictureAfterPlayerSwap = false
         pendingPictureInPictureStart?.cancel()
         pendingPictureInPictureStart = nil
@@ -1857,6 +1958,7 @@ final class PlayerCoordinator: NSObject, AVPlayerViewControllerDelegate, AVPictu
     private func adoptPlayer(_ newPlayer: AVPlayer, controller: AVPlayerViewController) {
         newPlayer.defaultRate = currentSpeed
         player = newPlayer
+        observeRelayFailures(on: newPlayer)
         if isInPictureInPicture {
             notePictureInPicturePlayerReplaced()
         } else {
@@ -1897,10 +1999,20 @@ final class PlayerCoordinator: NSObject, AVPlayerViewControllerDelegate, AVPictu
 
     func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         logPictureInPicture("willStart \(pictureInPictureStateSummary())")
+        isPictureInPictureStarting = true
     }
 
     func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         logPictureInPicture("didStart \(pictureInPictureStateSummary())")
+        isPictureInPictureStarting = false
+        handPlaybackToPictureInPicture(closingFullScreen: true)
+    }
+
+    /// The corner window owns playback from here: the coordinator and container are kept by
+    /// `PlayerPresenter` so progress reporting and restore work with no full-screen player.
+    /// `closingFullScreen` dismisses the full-screen player if it's still up; it's `false` when
+    /// the user already closed it.
+    private func handPlaybackToPictureInPicture(closingFullScreen: Bool) {
         isInPictureInPicture = true
         resumePictureInPictureAfterPlayerSwap = false
         // AVPlayerViewController pauses its player when its view leaves the window.
@@ -1914,7 +2026,7 @@ final class PlayerCoordinator: NSObject, AVPlayerViewControllerDelegate, AVPictu
         MainActor.assumeIsolated {
             PlayerPresenter.shared.beginPictureInPictureSession(coordinator: self, container: container)
         }
-        if container.viewIfLoaded?.window != nil || container.presentingViewController != nil {
+        if closingFullScreen, container.viewIfLoaded?.window != nil || container.presentingViewController != nil {
             container.dismissForPictureInPicture()
         }
     }
@@ -1955,6 +2067,7 @@ final class PlayerCoordinator: NSObject, AVPlayerViewControllerDelegate, AVPictu
 
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         logPictureInPicture("didStop swapResume=\(resumePictureInPictureAfterPlayerSwap) \(pictureInPictureStateSummary())")
+        isPictureInPictureStarting = false
         if resumePictureInPictureAfterPlayerSwap {
             resumePictureInPictureAfterPlayerSwap = false
             isInPictureInPicture = false
@@ -1987,11 +2100,32 @@ final class PlayerCoordinator: NSObject, AVPlayerViewControllerDelegate, AVPictu
     ) {
         let ns = error as NSError
         logPictureInPicture("failedToStart domain=\(ns.domain) code=\(ns.code) \(ns.localizedDescription) \(pictureInPictureStateSummary())")
+        isPictureInPictureStarting = false
+        let onScreen = containerController?.viewIfLoaded?.window != nil
+            || containerController?.presentingViewController != nil
+        guard onScreen else {
+            // The full-screen player was closed while the window was opening, so nothing shows
+            // the video now: end playback as a normal close would have.
+            isInPictureInPicture = false
+            MainActor.assumeIsolated {
+                PlayerPresenter.shared.releasePictureInPictureSession(matching: self)
+            }
+            performDismissCleanup()
+            return
+        }
         returnVideoToFullScreenPlayer()
     }
 
     func performDismissCleanup() {
         guard !isInPictureInPicture else { return }
+        // Back closed the full-screen player while the corner window was opening (AVKit can take
+        // a while to call `didStart`, e.g. for 4K files). Keep the video playing in the window
+        // instead of stopping it.
+        if !didCallDismiss, isPictureInPictureStarting || pictureInPictureController?.isPictureInPictureActive == true {
+            logPictureInPicture("full-screen player closed while Picture in Picture is starting; keeping playback \(pictureInPictureStateSummary())")
+            handPlaybackToPictureInPicture(closingFullScreen: false)
+            return
+        }
         guard !didCallDismiss else { return }
         didCallDismiss = true
         let dismissedVideoId = videoId
@@ -2006,6 +2140,7 @@ final class PlayerCoordinator: NSObject, AVPlayerViewControllerDelegate, AVPictu
         sleepTimer?.invalidate()
         sleepTimer = nil
         statusObservation = nil
+        relayFailureObservation = nil
         nextItemPrefetch?.task.cancel()
         nextItemPrefetch = nil
         captions = []
@@ -2247,6 +2382,7 @@ final class PlayerCoordinator: NSObject, AVPlayerViewControllerDelegate, AVPictu
                 case .failed:
                     let err = item.error
                     PlaybackLog.log.error("resolution switch failed videoId=\(self.videoId, privacy: .public) \(err?.localizedDescription ?? "nil", privacy: .public)")
+                    if self.recoverFromRelayFailure(of: item, resumeAt: seekSeconds) { return }
                     self.statusObservation?.invalidate()
                     self.statusObservation = nil
                     self.transportBar?.clearHeldPlayhead()

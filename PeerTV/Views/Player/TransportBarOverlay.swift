@@ -2275,6 +2275,23 @@ final class TransportBarController: NSObject {
             return
         }
 
+        // A downloaded video plays from disk, so there's no download speed; the detailed
+        // readout still shows its resolution.
+        if (item.asset as? AVURLAsset)?.url.isFileURL == true {
+            guard PlayerSettings.playbackStats == .detailed else {
+                rootView.barView.updateDownloadSpeedDisplay(nil)
+                return
+            }
+            rootView.barView.updateDownloadSpeedDisplay(
+                .idle,
+                detail: TransportBarOverlayView.fmtStreamDetail(
+                    height: Int(item.presentationSize.height.rounded()),
+                    bitrate: Self.indicatedBitrate(from: item)
+                )
+            )
+            return
+        }
+
         let now = Date()
         if let lastSampleAt = lastThroughputSampleAt {
             let elapsed = now.timeIntervalSince(lastSampleAt)
