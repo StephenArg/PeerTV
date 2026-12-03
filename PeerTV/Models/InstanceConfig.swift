@@ -75,11 +75,11 @@ enum PeerTubeDirectory {
     /// The directory's entry for one host, or `nil` when it doesn't list the host.
     static func lookup(host: String) async throws -> PeerTubeDirectoryInstance? {
         var components = URLComponents(url: instancesURL, resolvingAgainstBaseURL: false)!
-        components.queryItems = [
+        components.setServerQueryItems([
             URLQueryItem(name: "start", value: "0"),
             URLQueryItem(name: "count", value: "5"),
             URLQueryItem(name: "search", value: host),
-        ]
+        ])
         var request = URLRequest(url: components.url!)
         request.timeoutInterval = 15
         let (data, response) = try await URLSession.shared.data(for: request)

@@ -387,7 +387,7 @@ final class PeerTubeAPIClient: @unchecked Sendable {
         var components = URLComponents(url: base.appendingPathComponent(endpoint.path),
                                        resolvingAgainstBaseURL: false)
         let items = endpoint.queryItems
-        if !items.isEmpty { components?.queryItems = items }
+        if !items.isEmpty { components?.setServerQueryItems(items) }
         guard let url = components?.url else { throw APIError.invalidURL }
         var request = URLRequest(
             url: url,
@@ -483,17 +483,35 @@ final class PeerTubeAPIClient: @unchecked Sendable {
 
 // MARK: - Helpers
 
-private extension Dictionary where Key == String, Value == String {
+extension Dictionary where Key == String, Value == String {
+    /// `application/x-www-form-urlencoded` body. Keys are sorted so the body is deterministic.
     var urlEncodedData: Data? {
-        let encoded = map { key, value in
-            "\(key.urlQueryEncoded)=\(value.urlQueryEncoded)"
+        let encoded = sorted { $0.key < $1.key }.map { key, value in
+            "\(key.formURLEncoded)=\(value.formURLEncoded)"
         }.joined(separator: "&")
         return encoded.data(using: .utf8)
     }
 }
 
-private extension String {
-    var urlQueryEncoded: String {
-        addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? self
+extension String {
+    /// Percent-encodes everything but RFC 3986 unreserved ASCII characters. `.urlQueryAllowed`
+    /// is not enough for a form body: it leaves `&`, `=` and `+` as they are, so a password
+    /// containing `&` was split into two fields and a `+` arrived as a space.
+    var formURLEncoded: String {
+        addingPercentEncoding(withAllowedCharacters: Self.formUnreserved) ?? self
+    }
+
+    private static let formUnreserved = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    )
+}
+
+extension URLComponents {
+    /// Sets `queryItems` so that a `+` in a value reaches the server as `+`. `URLComponents`
+    /// leaves `+` unescaped, and servers read it as a space, so a search for "c++" arrived as
+    /// "c  ". After the setter every literal `+` comes from a value, so all of them are escaped.
+    mutating func setServerQueryItems(_ items: [URLQueryItem]) {
+        queryItems = items
+        percentEncodedQuery = percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
     }
 }
